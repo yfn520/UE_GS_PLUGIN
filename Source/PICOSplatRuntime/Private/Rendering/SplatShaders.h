@@ -104,6 +104,10 @@ SHADER_PARAMETER(FMatrix44f, local_to_world)
 SHADER_PARAMETER_STRUCT_INCLUDE(FPackedPositionParameters, Positions)
 SHADER_PARAMETER_SRV(Buffer<float4>, transforms)
 SHADER_PARAMETER_SRV(Buffer<float4>, colors)
+SHADER_PARAMETER_SRV(Buffer<float4>, rots)
+SHADER_PARAMETER_SRV(Buffer<float4>, scales)
+SHADER_PARAMETER(float, two_focal_length)
+SHADER_PARAMETER(FMatrix44f, local_to_view)
 END_SHADER_PARAMETER_STRUCT()
 
 /**

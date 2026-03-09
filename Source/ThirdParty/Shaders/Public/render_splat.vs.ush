@@ -24,6 +24,248 @@ Buffer<uint2> indices;
 Buffer<float4> positions;
 Buffer<float4> transforms;
 Buffer<float4> colors;
+Buffer<float4> rots;
+Buffer<float4> scales;
+float two_focal_length;
+float4x4 local_to_view;
+// 四元数 (X,Y,Z,W) 转旋转矩阵
+float3x3 QuatToRotMatrix(float4 quat)
+{
+	float x = quat.x, y = quat.y, z = quat.z, w = quat.w;
+	float3x3 R;
+	R[0][0] = 1.0f - 2.0f*y*y - 2.0f*z*z;
+	R[0][1] = 2.0f*x*y - 2.0f*z*w;
+	R[0][2] = 2.0f*x*z + 2.0f*y*w;
+	R[1][0] = 2.0f*x*y + 2.0f*z*w;
+	R[1][1] = 1.0f - 2.0f*x*x - 2.0f*z*z;
+	R[1][2] = 2.0f*y*z - 2.0f*x*w;
+	R[2][0] = 2.0f*x*z - 2.0f*y*w;
+	R[2][1] = 2.0f*y*z + 2.0f*x*w;
+	R[2][2] = 1.0f - 2.0f*x*x - 2.0f*y*y;
+	return R;
+}
+
+// 计算协方差矩阵 Sigma = R * S^2 * R^T
+// S^2 是对角矩阵，对角元素为 s.x^2, s.y^2, s.z^2
+float3x3 ComputeCovariance(float4 quat, float3 scale)
+{
+	float3x3 R = QuatToRotMatrix(quat);
+	float3x3 S = (float3x3)0;
+	S[0][0] = scale.x;
+	S[1][1] = scale.y;
+	S[2][2] = scale.z;
+
+	// 计算 S*S
+	float3x3 S2 = mul(S, S);
+	// 计算 R * S2
+	float3x3 RS2 = mul(R, S2);
+	// 计算 RS2 * R^T
+	float3x3 cov = mul(RS2, transpose(R));
+	return cov;
+}
+
+struct SplatCovariance
+{
+	float3 covA;
+	float3 covB;
+};
+
+float3x3 QuatToMat3(float4 R)
+{
+	float4 R2 = R + R;
+	float X = R2.x * R.w;
+	float4 Y = R2.y * R;
+	float4 Z = R2.z * R;
+	float W = R2.w * R.w;
+
+	return float3x3(
+		1.0 - Z.z - W,
+		Y.z + X,
+		Y.w - Z.x,
+		Y.z - X,
+		1.0 - Y.y - W,
+		Z.w + Y.x,
+		Y.w + Z.x,
+		Z.w - Y.x,
+		1.0 - Y.y - Z.z
+	);
+}
+
+// quat format: w, x, y, z 
+SplatCovariance CalcCovariance(float4 quat, float3 scale)
+{
+	float3x3 rot = QuatToMat3(quat);
+
+	// M = S * R
+	float3x3 M = transpose(float3x3(
+		scale.x * rot[0],
+		scale.y * rot[1],
+		scale.z * rot[2]
+	));
+
+	SplatCovariance cov;
+	cov.covA = float3(dot(M[0], M[0]), dot(M[0], M[1]), dot(M[0], M[2]));
+	cov.covB = float3(dot(M[1], M[1]), dot(M[1], M[2]), dot(M[2], M[2]));
+	return cov;
+}
+
+SplatCovariance ReadCovariance(uint splatid)
+{
+	float4 quat = rots[splatid];
+	float3 scale = scales[splatid];
+	return CalcCovariance(float4(quat.w, quat.x, quat.y, quat.z), scale);
+}
+
+struct SplatCenter
+{
+	float3 view;
+	float4 proj;
+	float4x4 modelView;
+	float projMat00;
+};
+
+// stores the offset from center for the current gaussian
+struct SplatCorner
+{
+	float2 offset; // corner offset from center in clip space
+	float2 uv; // corner uv
+#if GSPLAT_AA
+	float aaFactor; // for scenes generated with antialiasing
+#endif
+};
+
+bool InitCenter(float3 modelCenter, float4 centerProj, out SplatCenter center)
+{
+	//float4x4 modelToWorld = GetLocalToWorldMatrix();
+	//float4x4 worldToView = GetViewMatrix();
+	
+	float4 centerView = mul(float4(modelCenter, 1.0), local_to_view);
+	if (centerView.z < 0.0)
+	{
+		return false;
+	}
+	
+	centerProj.z = clamp(centerProj.z, -abs(centerProj.w), abs(centerProj.w));
+	center.view = centerView.xyz / centerView.w;
+	center.proj = centerProj;
+	center.projMat00 = 1;//viewToProj[0][0];
+	center.modelView = local_to_view;
+	return true;
+}
+
+// calculate the clip-space offset from the center for this gaussian
+bool InitCorner(float2 cornerUV, float3x3 Vrk, SplatCenter center, out SplatCorner corner)
+{
+	// 计算焦距focal：屏幕宽度 × 投影矩阵的x方向焦距系数（从投影矩阵提取实际焦距）
+    float focal = two_focal_length;//_ScreenParams.x * center.projMat00;
+	// 确定视图空间中的顶点位置v：
+	// - 正交投影(unity_OrthoParams.w==1)：v固定为(0,0,1)（正交无深度缩放）
+	// - 透视投影：使用顶点在视图空间的坐标center.view.xyz
+   // float3 v = unity_OrthoParams.w == 1.0 ? float3(0.0, 0.0, 1.0) : center.view.xyz;
+	float3 v = center.view.xyz;
+	
+	// 计算雅可比矩阵(J)的核心系数：
+	// J1 = f / z：透视投影的基础缩放因子（f=焦距，z=视图空间深度）
+	// J2 = -f*xy / z²：透视投影的深度依赖修正项（非线性变换的偏导数）
+    float J1 = focal / v.z;
+    float2 J2 = -J1 / v.z * v.xy;
+	
+	// 构造3x2的透视投影雅可比矩阵J（线性近似非线性的透视投影变换）
+	// 雅可比矩阵描述了3D点到2D屏幕点的局部线性变换关系
+    float3x3 J = float3x3(
+        J1, 0.0, J2.x,
+        0.0, J1, J2.y,
+        0.0, 0.0, 0.0
+    );
+
+	// W矩阵：模型视图矩阵（将3D高斯从模型空间转换到视图空间）
+	// T矩阵：雅可比矩阵 × 模型视图矩阵（组合投影和视图变换）
+	// 计算投影后的2D协方差矩阵cov：T × Vrk × T^T
+	// 核心公式：将3D协方差矩阵投影到2D屏幕空间，得到2D椭圆的协方差
+    float3x3 W = center.modelView;
+    float3x3 T = mul(J, W);
+    float3x3 cov = mul(mul(T, Vrk), transpose(T));
+
+    // #if GSPLAT_AA
+    //     // calculate AA factor
+    //     float detOrig = cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1];
+    //     float detBlur = (cov[0][0] + 0.3) * (cov[1][1] + 0.3) - cov[0][1] * cov[0][1];
+    //     corner.aaFactor = sqrt(max(detOrig / detBlur, 0.0));
+    // #endif
+
+	
+	// 提取2D协方差矩阵的关键元素（添加0.3偏移避免数值过小导致的渲染异常）
+    float diagonal1 = cov[0][0] + 0.3; // 协方差矩阵对角线元素cov[0][0]（x方向方差）
+    float offDiagonal = cov[0][1]; // 协方差矩阵非对角线元素cov[0][1]（xy方向协方差）
+    float diagonal2 = cov[1][1] + 0.3; // 协方差矩阵对角线元素cov[1][1]（y方向方差）
+	
+	// 特征值分解：将2D协方差矩阵转换为椭圆的主轴长度和方向
+	// mid：迹的一半（对角线元素平均值）
+	// radius：特征值差值的一半（通过勾股定理计算）
+	// lambda1/lambda2：协方差矩阵的两个特征值（对应椭圆的两个主轴长度的平方）
+    float mid = 0.5 * (diagonal1 + diagonal2);
+    float radius = length(float2((diagonal1 - diagonal2) / 2.0, offDiagonal));
+    float lambda1 = mid + radius; // 长轴特征值
+    float lambda2 = max(mid - radius, 0.1); // 短轴特征值（最小值0.1避免椭圆消失）
+
+	// 限制高斯核的最大尺寸：取屏幕宽高中较小值且不超过1024（防止过大的高斯影响性能）
+    // Use the smaller viewport dimension to limit the kernel size relative to the screen resolution.
+	half2 res = get_render_resolution();
+	
+    float vmin = min(1024.0, min(res.x, res.y));
+
+	// 计算椭圆两个主轴的实际长度（sqrt(2λ)是高斯核3σ范围的近似，乘以2扩大绘制范围）
+	// 同时限制长度不超过vmin，避免渲染异常
+    float l1 = 2.0 * min(sqrt(2.0 * lambda1), vmin);
+    float l2 = 2.0 * min(sqrt(2.0 * lambda2), vmin);
+
+	// 提前剔除：如果高斯的两个主轴长度都小于2像素，直接跳过渲染（优化性能）
+    // early-out gaussians smaller than 2 pixels
+    if (l1 < 2.0 && l2 < 2.0)
+    {
+        return false;
+    }
+
+	// 计算屏幕空间缩放系数c：将归一化设备坐标(NDC)转换为屏幕像素坐标的比例
+	// center.proj.ww：投影后的w分量，_ScreenParams.xy：屏幕分辨率
+    float2 c = center.proj.ww / res.xy;
+
+	// 视锥体裁剪：检查高斯是否超出屏幕x/y轴范围，超出则剔除
+    // cull against frustum x/y axes
+    float maxL = max(l1, l2);
+	// abs(center.proj.xy)：高斯中心在NDC空间的xy坐标
+	// float2(maxL, maxL)*c：高斯在屏幕空间的最大覆盖范围（转换为NDC）
+	// center.proj.ww：NDC的w分量（裁剪阈值）
+    if (any(abs(center.proj.xy) - float2(maxL, maxL) * c > center.proj.ww))
+    {
+        return false;
+    }
+	
+	// 计算椭圆的主轴方向向量（特征向量）：归一化确保方向正确
+	// float2(offDiagonal, lambda1 - diagonal1)：特征向量的原始值
+	// v1：长轴方向的向量（长度l1 × 方向向量）
+	// v2：短轴方向的向量（长度l2 × 垂直于长轴的方向）
+    float2 diagonalVector = normalize(float2(offDiagonal, lambda1 - diagonal1));
+    float2 v1 = l1 * diagonalVector;
+    float2 v2 = l2 * float2(diagonalVector.y, -diagonalVector.x);
+
+	// 计算当前顶点的屏幕空间偏移量：
+	// source.cornerUV：正方形顶点的UV（如(1,1),(-1,1)等）
+	// 用UV乘以长短轴向量，得到椭圆顶点的位置，再乘以缩放系数c转换为屏幕空间
+	// 传递原始UV坐标（用于后续片元着色器计算高斯权重）
+    corner.offset = (cornerUV.x * v1 + cornerUV.y * v2) * c;
+    corner.uv = cornerUV;
+
+    return true;
+}
+
+void ClipCorner(inout SplatCorner corner, float alpha)
+{
+	float clip = min(1.0, sqrt(-log(1.0 / 255.0 / alpha)) / 2.0);
+	corner.offset *= clip;
+	corner.uv *= clip;
+}
+
 /**
  * Generates a vertex bounding a splat.
  *
@@ -63,7 +305,51 @@ void main(in uint in_id : SV_VertexID,
     out_position = float4(0.f, 0.f, 0.f, 0.f);
     return;
   }
+	
+	SplatCenter center;
+	if (!InitCenter(pos_local, pos_clip, center))
+	{
+		out_position = float4(0.f, 0.f, 0.f, 0.f);
+		return;
+	}
+	
+	float2 corners[6] = {
+		float2(-RADIUS_SIGMA_OVER_SQRT_2, -RADIUS_SIGMA_OVER_SQRT_2),
+		float2(RADIUS_SIGMA_OVER_SQRT_2, -RADIUS_SIGMA_OVER_SQRT_2),
+		float2(-RADIUS_SIGMA_OVER_SQRT_2, RADIUS_SIGMA_OVER_SQRT_2),
+		float2(RADIUS_SIGMA_OVER_SQRT_2, -RADIUS_SIGMA_OVER_SQRT_2),
+		float2(-RADIUS_SIGMA_OVER_SQRT_2, RADIUS_SIGMA_OVER_SQRT_2),
+		float2(RADIUS_SIGMA_OVER_SQRT_2, RADIUS_SIGMA_OVER_SQRT_2)};
+	
 
+	float4 q = rots[splat_id]; // (X, Y, Z, W)
+	float3 s = scales[splat_id].xyz; // 已经是cm单位 l
+	float3x3 Vrk = ComputeCovariance(q,s);
+	
+	// SplatCovariance covariance = ReadCovariance(splat_id);
+	// float3 covA = covariance.covA;
+	// float3 covB = covariance.covB;
+	// float3x3 Vrk = float3x3(
+	// 	covA.x, covA.y, covA.z,
+	// 	covA.y, covB.x, covB.y,
+	// 	covA.z, covB.y, covB.z
+	// );
+	
+	SplatCorner corner;
+	float2 cornerUV = corners[in_id % 6];
+	if (!InitCorner(cornerUV, Vrk, center, corner))
+	{
+		out_position = float4(0.f, 0.f, 0.f, 0.f);
+		return;
+	}
+	
+	
+	float4 color = colors[splat_id];
+	ClipCorner(corner, color.w);
+	
+	out_position = center.proj + float4(corner.offset.x, corner.offset.y, 0, 0);
+	out_color = float4(max(color.rgb, float3(0, 0, 0)), color.a);
+	out_sig_div_sqrt_2 = corner.uv;
   /**
 	 * Fit triangle to splat.
 	 *
@@ -83,24 +369,24 @@ void main(in uint in_id : SV_VertexID,
 	 * Note: Using RADIUS_SIGMA_OVER_SQRT_2 here rather than just +/-1, as it
 	 * removes a multiply from the below `out_sig_div_sqrt_2` assignment.
 	 */
-  float4 t = transforms[splat_id];
-  float2 corners[6] = {
-      float2(-RADIUS_SIGMA_OVER_SQRT_2, -RADIUS_SIGMA_OVER_SQRT_2),
-      float2(RADIUS_SIGMA_OVER_SQRT_2, -RADIUS_SIGMA_OVER_SQRT_2),
-      float2(-RADIUS_SIGMA_OVER_SQRT_2, RADIUS_SIGMA_OVER_SQRT_2),
-      float2(RADIUS_SIGMA_OVER_SQRT_2, -RADIUS_SIGMA_OVER_SQRT_2),
-      float2(-RADIUS_SIGMA_OVER_SQRT_2, RADIUS_SIGMA_OVER_SQRT_2),
-      float2(RADIUS_SIGMA_OVER_SQRT_2, RADIUS_SIGMA_OVER_SQRT_2)};
-  // Scale to xσ/sqrt(2).
-  float2 offset = mul(float2x2(t.x, t.y, t.z, t.w), corners[in_id % 6]);
-  // (Pixel size * 2) to NDC.
-  offset /= get_render_resolution();
-
-  // Actual vertex position.
-  out_position =
-      float4(pos_clip.xy + offset * pos_clip.w, pos_clip.z, pos_clip.w);
-  // Distance from center, in σ, for interpolating in fragment shader.
-  out_sig_div_sqrt_2 = corners[in_id % 6];
-  // Color.
-  out_color = colors[splat_id];
+  // float4 t = transforms[splat_id];
+  // float2 corners[6] = {
+  //     float2(-RADIUS_SIGMA_OVER_SQRT_2, -RADIUS_SIGMA_OVER_SQRT_2),
+  //     float2(RADIUS_SIGMA_OVER_SQRT_2, -RADIUS_SIGMA_OVER_SQRT_2),
+  //     float2(-RADIUS_SIGMA_OVER_SQRT_2, RADIUS_SIGMA_OVER_SQRT_2),
+  //     float2(RADIUS_SIGMA_OVER_SQRT_2, -RADIUS_SIGMA_OVER_SQRT_2),
+  //     float2(-RADIUS_SIGMA_OVER_SQRT_2, RADIUS_SIGMA_OVER_SQRT_2),
+  //     float2(RADIUS_SIGMA_OVER_SQRT_2, RADIUS_SIGMA_OVER_SQRT_2)};
+  // // Scale to xσ/sqrt(2).
+  // float2 offset = mul(float2x2(t.x, t.y, t.z, t.w), corners[in_id % 6]);
+  // // (Pixel size * 2) to NDC.
+  // offset /= get_render_resolution();
+  //
+  // // Actual vertex position.
+  // out_position =
+  //     float4(pos_clip.xy + offset * pos_clip.w, pos_clip.z, pos_clip.w);
+  // // Distance from center, in σ, for interpolating in fragment shader.
+  // out_sig_div_sqrt_2 = corners[in_id % 6];
+  // // Color.
+  // out_color = colors[splat_id];
 }

@@ -34,7 +34,11 @@ SetSharedParameters(const FSceneView& View, FSplatSceneProxy* Proxy)
 	Params.Positions = MakePositionParams(Proxy);
 	Params.transforms = Proxy->GetTransformsSRV();
 	Params.colors = Proxy->GetColorsSRV();
-
+	Params.rots = Proxy->GetRotsSRV();
+	Params.scales = Proxy->GetScalesSRV();
+	Params.two_focal_length = 2 * GetFocalLength(View);
+	Params.local_to_view =
+		FMatrix44f(Proxy->GetLocalToWorld() * GetView(View));
 	return Params;
 }
 } // namespace
