@@ -15,9 +15,10 @@
  * @param in_color - The splat's base color.
  * @param out_color - Fragment color.
  */
-void main(in half2 sig_div_sqrt_2 : DELTA_STD_DEVS,
-          in nointerpolation half4 in_color : COLOR,
-          out half4 out_color : SV_Target0) {
+
+void main(in float2 sig_div_sqrt_2 : DELTA_STD_DEVS,
+          in nointerpolation float4 in_color : COLOR,
+          out float4 out_color : SV_Target0) {
   /**
 	 * Find the square of the distance from the center of the splat, in standard
 	 * deviations (σ):
@@ -32,7 +33,7 @@ void main(in half2 sig_div_sqrt_2 : DELTA_STD_DEVS,
 	 *
 	 * Note: This is r_σ^2 / 2, as it moves a division from here to earlier.
 	 */
-  half sig_sq_div_2 = dot(sig_div_sqrt_2, sig_div_sqrt_2);
+  float sig_sq_div_2 = dot(sig_div_sqrt_2, sig_div_sqrt_2);
 
   /**
 	 * The Gaussian function (as used here) is of the form:
@@ -61,8 +62,14 @@ void main(in half2 sig_div_sqrt_2 : DELTA_STD_DEVS,
 	 * shader. As such, clipping to xσ standard deviations is done by clipping
 	 * at x^2 / 2, and no 1/2 is multiplied in here.
 	 */
-  half alpha_gaussian = (sig_sq_div_2 < CUTOFF_RADIUS_SIGMA_SQUARED_OVER_2)
-                            ? in_color.a / exp(sig_sq_div_2)
-                            : 0;
-  out_color = half4(in_color.rgb, alpha_gaussian);
+	// float alpha_gaussian = (sig_sq_div_2 < CUTOFF_RADIUS_SIGMA_SQUARED_OVER_2)
+	//                           ? in_color.a / exp(sig_sq_div_2)
+	//                           : 0;
+	// out_color = float4(in_color.rgb, alpha_gaussian);
+  
+	float A = sig_sq_div_2;
+	if (A > 1.0) discard;
+	float alpha = (exp(A * -4.0) - exp(-4.0)) * 1.0 / (1.0 - exp(-4.0)) * in_color.a;
+	if (alpha < 1.0 / 255.0) discard;
+	out_color = float4(in_color.rgb * alpha, alpha);
 }

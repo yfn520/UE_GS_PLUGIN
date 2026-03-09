@@ -73,6 +73,20 @@ public:
 		return CovariancesCM->ShaderResourceViewRHI;
 	}
 
+	FShaderResourceViewRHIRef GetRotsSRV() const
+	{
+		check(Rots);
+		check(Rots->ShaderResourceViewRHI);
+		return Rots->ShaderResourceViewRHI;
+	}
+	
+	FShaderResourceViewRHIRef GetScalesSRV() const
+	{
+		check(Scales);
+		check(Scales->ShaderResourceViewRHI);
+		return Scales->ShaderResourceViewRHI;
+	}
+	
 	/**
 	 * @return The number of splats in this asset.
 	 */
@@ -171,12 +185,16 @@ private:
 	 * asset is constructed. This way, at least these buffers can always be
 	 * valid post-construction.
 	 */
-	std::optional<PICO::Splat::TSplatStaticBuffer<PICO::Splat::FPackedPos>>
+	std::optional<PICO::Splat::TSplatStaticBuffer<FVector4f>>
 		Positions;
 	std::optional<PICO::Splat::TSplatStaticBuffer<PICO::Splat::FPackedCovMat>>
 		CovariancesCM;
 	std::optional<PICO::Splat::TSplatStaticBuffer<FColor>> Colors;
 
+	std::optional<PICO::Splat::TSplatStaticBuffer<FVector4f>>
+	Rots;
+	std::optional<PICO::Splat::TSplatStaticBuffer<FVector4f>>
+	Scales;
 	TArray<FVector3f> ConvexHullVertices;
 	TArray<uint32> ConvexHullIndices;
 

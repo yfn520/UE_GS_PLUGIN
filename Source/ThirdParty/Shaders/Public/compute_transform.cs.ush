@@ -15,10 +15,47 @@
  * - pos_min_cm
  */
 
-Buffer<uint> positions;
+Buffer<float4> positions;
 Buffer<uint2> covariances;
-RWBuffer<half4> transforms;
+RWBuffer<float4> transforms;
+Buffer<float4> rots;
+Buffer<float4> scales;
 
+// 四元数 (X,Y,Z,W) 转旋转矩阵
+float3x3 QuatToRotMatrix(float4 quat)
+{
+	float x = quat.x, y = quat.y, z = quat.z, w = quat.w;
+	float3x3 R;
+	R[0][0] = 1.0f - 2.0f*y*y - 2.0f*z*z;
+	R[0][1] = 2.0f*x*y - 2.0f*z*w;
+	R[0][2] = 2.0f*x*z + 2.0f*y*w;
+	R[1][0] = 2.0f*x*y + 2.0f*z*w;
+	R[1][1] = 1.0f - 2.0f*x*x - 2.0f*z*z;
+	R[1][2] = 2.0f*y*z - 2.0f*x*w;
+	R[2][0] = 2.0f*x*z - 2.0f*y*w;
+	R[2][1] = 2.0f*y*z + 2.0f*x*w;
+	R[2][2] = 1.0f - 2.0f*x*x - 2.0f*y*y;
+	return R;
+}
+
+// 计算协方差矩阵 Sigma = R * S^2 * R^T
+// S^2 是对角矩阵，对角元素为 s.x^2, s.y^2, s.z^2
+float3x3 ComputeCovariance(float4 quat, float3 scale)
+{
+	float3x3 R = QuatToRotMatrix(quat);
+	float3x3 S = (float3x3)0;
+	S[0][0] = scale.x;
+	S[1][1] = scale.y;
+	S[2][2] = scale.z;
+
+	// 计算 S*S
+	float3x3 S2 = mul(S, S);
+	// 计算 R * S2
+	float3x3 RS2 = mul(R, S2);
+	// 计算 RS2 * R^T
+	float3x3 cov = mul(RS2, transpose(R));
+	return cov;
+}
 /**
  * Calculate a 2x2 transform for projecting a splat into screen space.
  *
@@ -37,7 +74,7 @@ RWBuffer<half4> transforms;
     return;
   }
 
-  float4 pos_local = unpack_pos(positions[splat_id], pos_scale_cm, pos_min_cm);
+  float4 pos_local = positions[splat_id];//unpack_pos(positions[splat_id], pos_scale_cm, pos_min_cm);
   float3 pos_view = mul(pos_local, local_to_view);
 
   /**
@@ -59,7 +96,14 @@ RWBuffer<half4> transforms;
 	 * The diagonal represents the variance along each axis (x, y, z).
 	 * The off-diagonal is the covariance between axes (xy, xz, yz).
 	 */
-  float3x3 sig = unpack_cov_mat(covariances[splat_id]);
+	
+// 从 buffer 读取
+float4 q = rots[splat_id]; // (X, Y, Z, W)
+float3 s = scales[splat_id].xyz; // 已经是cm单位 l
+	
+	float3x3 sig = ComputeCovariance(q,s);
+	
+ // float3x3 sig = unpack_cov_mat(covariances[splat_id]);
 
   /* View matrix W, with model transform multiplied in: */
   float3x3 W = float3x3(local_to_view[0].xyz, local_to_view[1].xyz,
@@ -212,5 +256,5 @@ RWBuffer<half4> transforms;
 	 * from [0, w/h) of screen space to [-1, 1] of NDC.
 	 */
   float2 scale = two_focal_length / pos_view.z * sqrt_two_sigma;
-  transforms[splat_id] = half4(v_0.x, -v_0.y, v_0.y, v_0.x) * scale.xyxy;
+  transforms[splat_id] = float4(v_0.x, -v_0.y, v_0.y, v_0.x) * scale.xyxy;
 }

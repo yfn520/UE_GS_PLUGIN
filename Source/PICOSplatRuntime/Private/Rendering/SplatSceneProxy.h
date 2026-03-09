@@ -105,6 +105,17 @@ public:
 		return Asset->GetCovariancesSRV();
 	}
 
+	FShaderResourceViewRHIRef GetRotsSRV() const
+	{
+		check(Asset);
+		return Asset->GetRotsSRV();
+	}
+	
+	FShaderResourceViewRHIRef GetScalesSRV() const
+	{
+		check(Asset);
+		return Asset->GetScalesSRV();
+	}
 	/**
 	 * Gets the active index buffer SRV. This works for both CPU and GPU
 	 * sorting.

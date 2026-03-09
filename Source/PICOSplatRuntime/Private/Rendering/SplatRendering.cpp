@@ -102,6 +102,8 @@ FRDGPassRef ComputeTransforms(
 	SplatParams->Positions = MakePositionParams(Proxy);
 	SplatParams->covariances = Proxy->GetCovariancesSRV();
 	SplatParams->transforms = Proxy->GetTransformsUAV();
+	SplatParams->rots = Proxy->GetRotsSRV();
+	SplatParams->scales = Proxy->GetScalesSRV();
 
 	return FComputeShaderUtils::AddPass(
 		GraphBuilder,
@@ -159,8 +161,17 @@ void RenderSplatCPUSort(
 	GraphicsPSOInit.BlendState = TStaticBlendState<
 		CW_RGBA,
 		BO_Add,
-		BF_SourceAlpha,
-		BF_InverseSourceAlpha>::GetRHI();
+		BF_One,
+		BF_InverseSourceAlpha,
+		BO_Add, BF_One, BF_InverseSourceAlpha
+	>::GetRHI();
+	
+	// GraphicsPSOInit.BlendState = TStaticBlendState<
+	// CW_RGBA,
+	// BO_Add,
+	// BF_SourceAlpha,
+	// BF_InverseSourceAlpha>::GetRHI();
+	
 	RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
 
 	SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
@@ -222,10 +233,13 @@ void RenderSplatGPUSort(
 		TStaticDepthStencilState<false>::GetRHI();
 	GraphicsPSOInit.RasterizerState = TStaticRasterizerState<>::GetRHI();
 	GraphicsPSOInit.BlendState = TStaticBlendState<
-		CW_RGBA,
-		BO_Add,
-		BF_SourceAlpha,
-		BF_InverseSourceAlpha>::GetRHI();
+	CW_RGBA,
+	BO_Add,
+	BF_SourceAlpha,
+	BF_InverseSourceAlpha>::GetRHI();
+	
+		//BF_SourceAlpha,
+	//	BF_InverseSourceAlpha>::GetRHI();
 	RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
 
 	SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);

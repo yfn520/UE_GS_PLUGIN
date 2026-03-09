@@ -24,7 +24,7 @@ constexpr uint32 THREAD_GROUP_SIZE_X = 32;
 BEGIN_SHADER_PARAMETER_STRUCT(FPackedPositionParameters, )
 SHADER_PARAMETER(FVector3f, pos_min_cm)
 SHADER_PARAMETER(FVector3f, pos_scale_cm)
-SHADER_PARAMETER_SRV(Buffer<uint>, positions)
+SHADER_PARAMETER_SRV(Buffer<FVector4f>, positions)
 END_SHADER_PARAMETER_STRUCT()
 
 /**
@@ -69,6 +69,8 @@ class FComputeTransformCS final : public FGlobalShader
 	SHADER_PARAMETER_STRUCT_INCLUDE(FPackedPositionParameters, Positions)
 	SHADER_PARAMETER_SRV(Buffer<uint2>, covariances)
 	SHADER_PARAMETER_UAV(RWBuffer<float4>, transforms)
+	SHADER_PARAMETER_SRV(Buffer<FVector4f>, rots)
+	SHADER_PARAMETER_SRV(Buffer<FVector4f>, scales)
 	END_SHADER_PARAMETER_STRUCT()
 
 public:

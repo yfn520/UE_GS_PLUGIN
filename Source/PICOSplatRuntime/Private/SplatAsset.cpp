@@ -30,7 +30,16 @@ void USplatAsset::BeginDestroy()
 	{
 		BeginReleaseResource(&*Colors);
 	}
-
+	
+	if (Rots)
+	{
+		BeginReleaseResource(&*Rots);
+	}
+	if (Scales)
+	{
+		BeginReleaseResource(&*Scales);
+	}
+	
 	ReleaseResourcesFence.BeginFence();
 }
 
@@ -39,7 +48,9 @@ void USplatAsset::BeginInit()
 	check(Positions);
 	check(CovariancesCM);
 	check(Colors);
-
+	check(Rots);
+	check(Scales);
+	
 	FName Name = FName(GetPathName());
 
 	Positions->SetOwnerName(Name);
@@ -48,6 +59,10 @@ void USplatAsset::BeginInit()
 	BeginInitResource(&*CovariancesCM);
 	Colors->SetOwnerName(Name);
 	BeginInitResource(&*Colors);
+	Rots->SetOwnerName(Name);
+	BeginInitResource(&*Rots);
+	Scales->SetOwnerName(Name);
+	BeginInitResource(&*Scales);
 }
 
 bool USplatAsset::IsReadyForFinishDestroy()
@@ -86,6 +101,7 @@ void USplatAsset::Serialize(FArchive& Ar)
 	{
 		Ar << PositionsFullPrecision;
 		Ar << CovariancesCM << Colors;
+		Ar << Rots << Scales;
 		Ar << ConvexHullVertices << ConvexHullIndices;
 	}
 }
@@ -99,6 +115,13 @@ void USplatAsset::SetCovariancesQuatScaleMeters(
 
 	TStaticMeshVertexData<FPackedCovMat> Data;
 	Data.ResizeBuffer(NumSplats);
+	
+	TStaticMeshVertexData<FVector4f> rotData;
+	rotData.ResizeBuffer(NumSplats);
+	
+	TStaticMeshVertexData<FVector4f> scaleData;
+	scaleData.ResizeBuffer(NumSplats);
+	
 	for (int32 Index = 0; Index < Data.Num(); ++Index)
 	{
 		FMatrix44f R = FRotationMatrix44f::Make(Rotations[Index]);
@@ -109,8 +132,16 @@ void USplatAsset::SetCovariancesQuatScaleMeters(
 		// Note: R^-1 = R^T.
 		reinterpret_cast<FPackedCovMat*>(Data.GetDataPointer())[Index] =
 			FPackedCovMat(R.GetTransposed() * S * S * R);
+		
+		FQuat4f Quat = Rotations[Index];
+		reinterpret_cast<FVector4f*>(rotData.GetDataPointer())[Index] = FVector4f(Quat.X, Quat.Y, Quat.Z, Quat.W);
+		reinterpret_cast<FVector4f*>(scaleData.GetDataPointer())[Index] = MetersToCentimeters * ScalesMeters[Index];
+		
 	}
 
+	Rots = TSplatStaticBuffer(std::move(rotData));
+	Scales = TSplatStaticBuffer(std::move(scaleData));
+	
 	CovariancesCM = TSplatStaticBuffer(std::move(Data));
 }
 
@@ -149,13 +180,23 @@ void USplatAsset::SetPositionsMetersInternal(
 	PosScaleCM = MetersToCentimeters * (PosMaxM - PosMinM) / FPackedPos::MAX;
 	PosMaxCM = MetersToCentimeters * PosMaxM;
 	PosMinCM = MetersToCentimeters * PosMinM;
-
-	TStaticMeshVertexData<FPackedPos> Data{/*InNeedsCPUAccess=*/false};
+	
+	// TStaticMeshVertexData<FPackedPos> Data{/*InNeedsCPUAccess=*/false};
+	// Data.ResizeBuffer(NumSplats);
+	// for (int32 Index = 0; Index < Data.Num(); ++Index)
+	// {
+	// 	reinterpret_cast<FPackedPos*>(Data.GetDataPointer())[Index] =
+	// 		(PositionsMeters[Index] - PosMinM) / (PosMaxM - PosMinM);
+	// }
+	// Positions = TSplatStaticBuffer(std::move(Data));
+	
+	
+	TStaticMeshVertexData<FVector4f> Data{/*InNeedsCPUAccess=*/false};
 	Data.ResizeBuffer(NumSplats);
 	for (int32 Index = 0; Index < Data.Num(); ++Index)
 	{
-		reinterpret_cast<FPackedPos*>(Data.GetDataPointer())[Index] =
-			(PositionsMeters[Index] - PosMinM) / (PosMaxM - PosMinM);
+		reinterpret_cast<FVector4f*>(Data.GetDataPointer())[Index] =
+			PositionsMeters[Index] * MetersToCentimeters;
 	}
 	Positions = TSplatStaticBuffer(std::move(Data));
 }
