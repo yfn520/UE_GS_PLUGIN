@@ -75,7 +75,12 @@ void RenderSplatCPUSort(
 	FRHICommandList& RHICmdList,
 	FRenderSplatCPUSortDeps* SplatParameters,
 	uint32 NumSplats,
-	const FSceneView& View);
+	const FSceneView& View,
+	const FBufferRHIRef& VertexBuffer,
+	const FBufferRHIRef& IndexBuffer,
+	uint32 SplatInstanceSize
+	
+	);
 
 /**
  * Draws a splat, sorted by GPU.

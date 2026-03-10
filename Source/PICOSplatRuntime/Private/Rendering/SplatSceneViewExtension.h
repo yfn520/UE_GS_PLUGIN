@@ -85,10 +85,18 @@ public:
 		check(IsInRenderingThread());
 		Proxies.Remove(Proxy);
 	}
+	
+	void BuildSplatMeshBuffers_RenderThread(FRHICommandListImmediate& RHICmdList);
 
 private:
 	bool bIsSortingOnGPU;
 	TSet<FSplatSceneProxy*> Proxies;
+	
+	bool BufferCreated;
+	uint32 SplatInstanceSize;
+	FBufferRHIRef OutVertexBuffer;
+	FBufferRHIRef OutIndexBuffer;
+	
 };
 
 } // namespace PICO::Splat

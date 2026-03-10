@@ -15,7 +15,6 @@
  * - world_to_clip: half3 -> half4
  * - get_render_resolution: () -> half2
  */
-
 #ifdef GPU_SORT
 Buffer<uint> indices;
 #else
@@ -28,6 +27,10 @@ Buffer<float4> rots;
 Buffer<float4> scales;
 float two_focal_length;
 float4x4 local_to_view;
+uint num_splats;
+float4x4 world_to_clip_cpu;
+float4x4 view_proj;
+
 // 四元数 (X,Y,Z,W) 转旋转矩阵
 float3x3 QuatToRotMatrix(float4 quat)
 {
@@ -113,6 +116,7 @@ SplatCovariance ReadCovariance(uint splatid)
 {
 	float4 quat = rots[splatid];
 	float3 scale = scales[splatid];
+	//return CalcCovariance(float4(quat.w, quat.x, quat.y, quat.z), scale);
 	return CalcCovariance(float4(quat.w, quat.x, quat.y, quat.z), scale);
 }
 
@@ -134,7 +138,7 @@ struct SplatCorner
 #endif
 };
 
-bool InitCenter(float3 modelCenter, float4 centerProj, out SplatCenter center)
+bool InitCenter(float3 modelCenter, out SplatCenter center)
 {
 	//float4x4 modelToWorld = GetLocalToWorldMatrix();
 	//float4x4 worldToView = GetViewMatrix();
@@ -145,10 +149,11 @@ bool InitCenter(float3 modelCenter, float4 centerProj, out SplatCenter center)
 		return false;
 	}
 	
+	float4 centerProj = mul(float4(modelCenter, 1.0), world_to_clip_cpu);
 	centerProj.z = clamp(centerProj.z, -abs(centerProj.w), abs(centerProj.w));
 	center.view = centerView.xyz / centerView.w;
 	center.proj = centerProj;
-	center.projMat00 = 1;//viewToProj[0][0];
+	center.projMat00 = view_proj[0][0];
 	center.modelView = local_to_view;
 	return true;
 }
@@ -156,8 +161,10 @@ bool InitCenter(float3 modelCenter, float4 centerProj, out SplatCenter center)
 // calculate the clip-space offset from the center for this gaussian
 bool InitCorner(float2 cornerUV, float3x3 Vrk, SplatCenter center, out SplatCorner corner)
 {
+	half2 res = get_render_resolution();
 	// 计算焦距focal：屏幕宽度 × 投影矩阵的x方向焦距系数（从投影矩阵提取实际焦距）
     float focal = two_focal_length;//_ScreenParams.x * center.projMat00;
+	//float focal = res.x * center.projMat00;
 	// 确定视图空间中的顶点位置v：
 	// - 正交投影(unity_OrthoParams.w==1)：v固定为(0,0,1)（正交无深度缩放）
 	// - 透视投影：使用顶点在视图空间的坐标center.view.xyz
@@ -183,6 +190,8 @@ bool InitCorner(float2 cornerUV, float3x3 Vrk, SplatCenter center, out SplatCorn
 	// 计算投影后的2D协方差矩阵cov：T × Vrk × T^T
 	// 核心公式：将3D协方差矩阵投影到2D屏幕空间，得到2D椭圆的协方差
     float3x3 W = center.modelView;
+	
+	W = transpose(W);
     float3x3 T = mul(J, W);
     float3x3 cov = mul(mul(T, Vrk), transpose(T));
 
@@ -210,7 +219,7 @@ bool InitCorner(float2 cornerUV, float3x3 Vrk, SplatCenter center, out SplatCorn
 
 	// 限制高斯核的最大尺寸：取屏幕宽高中较小值且不超过1024（防止过大的高斯影响性能）
     // Use the smaller viewport dimension to limit the kernel size relative to the screen resolution.
-	half2 res = get_render_resolution();
+	//half2 res = get_render_resolution();
 	
     float vmin = min(1024.0, min(res.x, res.y));
 
@@ -276,38 +285,48 @@ void ClipCorner(inout SplatCorner corner, float alpha)
  * @param out_sig_div_sqrt_2 - the radius of the splat, in σ's, over sqrt(2).
  * @param out_color - Base color of the splat.
  */
-void main(in uint in_id : SV_VertexID,
+void main(
+	in float3   in_position   : ATTRIBUTE0,      // xy=cornerUV, z=subIndex bits
+	in uint     in_instance_id : SV_InstanceID,
 #if WITH_VIEW_ID
-          in uint in_view_id : SV_ViewID,
+	in uint     in_view_id    : SV_ViewID,
 #endif
-          out float2 out_sig_div_sqrt_2 : DELTA_STD_DEVS,
-          out nointerpolation float4 out_color : COLOR,
-          out float4 out_position : SV_Position) {
+	out float2  out_sig_div_sqrt_2 : DELTA_STD_DEVS,
+	out nointerpolation float4 out_color : COLOR,
+	out float4  out_position  : SV_Position) {
   // If using CPU sorting, indices are packed as (index, distance). No #if
   // needed if explicitly adding .x.
-  uint splat_id = indices[in_id / 6].x;
-
+	// 还原 splat order
+	uint SubIndex = asuint(in_position.z);
+	uint Order    = in_instance_id * 128 + SubIndex;
+	
+  uint splat_id = indices[Order];//indices[in_id / 6].x;
+	if (splat_id > num_splats)
+	{
+		out_position = float4(0.f, 0.f, 0.f, 0.f);
+		return;
+	}
   float3 pos_local = positions[splat_id].xyz;//unpack_pos(positions[splat_id], pos_scale_cm, pos_min_cm);
-  float3 pos_world = mul(pos_local, (float3x3)local_to_world);
+//  float3 pos_world = mul(pos_local, (float3x3)local_to_world);
 
-  float4 pos_clip = world_to_clip(pos_world
-#if WITH_VIEW_ID
-                                 ,
-                                 in_view_id
-#endif
-  );
-
-  bool outside_frustum = pos_clip.x < -pos_clip.w || pos_clip.x > pos_clip.w ||
-                         pos_clip.y < -pos_clip.w || pos_clip.y > pos_clip.w ||
-                         pos_clip.z > pos_clip.w;
-
-  if (outside_frustum) {
-    out_position = float4(0.f, 0.f, 0.f, 0.f);
-    return;
-  }
+//   float4 pos_clip = world_to_clip(pos_world
+// #if WITH_VIEW_ID
+//                                  ,
+//                                  in_view_id
+// #endif
+//   );
+//
+//   bool outside_frustum = pos_clip.x < -pos_clip.w || pos_clip.x > pos_clip.w ||
+//                          pos_clip.y < -pos_clip.w || pos_clip.y > pos_clip.w ||
+//                          pos_clip.z > pos_clip.w;
+//
+//   if (outside_frustum) {
+//     out_position = float4(0.f, 0.f, 0.f, 0.f);
+//     return;
+//   }
 	
 	SplatCenter center;
-	if (!InitCenter(pos_local, pos_clip, center))
+	if (!InitCenter(pos_local, center))
 	{
 		out_position = float4(0.f, 0.f, 0.f, 0.f);
 		return;
@@ -324,19 +343,19 @@ void main(in uint in_id : SV_VertexID,
 
 	float4 q = rots[splat_id]; // (X, Y, Z, W)
 	float3 s = scales[splat_id].xyz; // 已经是cm单位 l
-	float3x3 Vrk = ComputeCovariance(q,s);
+	//float3x3 Vrk = ComputeCovariance(q,s);
 	
-	// SplatCovariance covariance = ReadCovariance(splat_id);
-	// float3 covA = covariance.covA;
-	// float3 covB = covariance.covB;
-	// float3x3 Vrk = float3x3(
-	// 	covA.x, covA.y, covA.z,
-	// 	covA.y, covB.x, covB.y,
-	// 	covA.z, covB.y, covB.z
-	// );
+	SplatCovariance covariance = ReadCovariance(splat_id);
+	float3 covA = covariance.covA;
+	float3 covB = covariance.covB;
+	float3x3 Vrk = float3x3(
+		covA.x, covA.y, covA.z,
+		covA.y, covB.x, covB.y,
+		covA.z, covB.y, covB.z
+	);
 	
 	SplatCorner corner;
-	float2 cornerUV = corners[in_id % 6];
+	float2 cornerUV = in_position.xy;
 	if (!InitCorner(cornerUV, Vrk, center, corner))
 	{
 		out_position = float4(0.f, 0.f, 0.f, 0.f);
@@ -345,9 +364,9 @@ void main(in uint in_id : SV_VertexID,
 	
 	
 	float4 color = colors[splat_id];
-	ClipCorner(corner, color.w);
+	//ClipCorner(corner, color.w);
 	
-	out_position = center.proj + float4(corner.offset.x, corner.offset.y, 0, 0);
+	out_position = center.proj + float4(-corner.offset.x, -corner.offset.y, 0, 0);
 	out_color = float4(max(color.rgb, float3(0, 0, 0)), color.a);
 	out_sig_div_sqrt_2 = corner.uv;
   /**

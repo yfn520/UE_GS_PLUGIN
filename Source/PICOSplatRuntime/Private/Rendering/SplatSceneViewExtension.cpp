@@ -37,8 +37,13 @@ SetSharedParameters(const FSceneView& View, FSplatSceneProxy* Proxy)
 	Params.rots = Proxy->GetRotsSRV();
 	Params.scales = Proxy->GetScalesSRV();
 	Params.two_focal_length = 2 * GetFocalLength(View);
+	
+	FMatrix44f l2v = FMatrix44f(Proxy->GetLocalToWorld() * View.ViewMatrices.GetViewMatrix());
 	Params.local_to_view =
-		FMatrix44f(Proxy->GetLocalToWorld() * GetView(View));
+		FMatrix44f(l2v);
+	Params.world_to_clip_cpu = FMatrix44f(Proxy->GetLocalToWorld() * GetViewProj(View));
+	Params.view_proj = FMatrix44f(GetViewProj(View));
+	//Params.num_splats = 
 	return Params;
 }
 } // namespace
@@ -62,6 +67,75 @@ FSplatSceneViewExtension::FSplatSceneViewExtension(
 	};
 
 	IsActiveThisFrameFunctions.Add(IsActiveFunctor);
+	
+	BufferCreated = false;
+	SplatInstanceSize = 128;
+
+	// 只投递一次，在渲染线程创建 buffer
+	ENQUEUE_RENDER_COMMAND(BuildSplatMeshBuffers)(
+		[this](FRHICommandListImmediate& RHICmdList)
+		{
+			BuildSplatMeshBuffers_RenderThread(RHICmdList);
+		});
+}
+
+void FSplatSceneViewExtension::BuildSplatMeshBuffers_RenderThread(
+    FRHICommandListImmediate& RHICmdList)
+{
+    check(IsInRenderingThread());
+
+    TArray<FVector3f> Positions;
+    TArray<uint32> Indices;
+    Positions.SetNum(4 * SplatInstanceSize);
+    Indices.SetNum(6 * SplatInstanceSize);
+
+    for (uint32 i = 0; i < SplatInstanceSize; ++i)
+    {
+        float SubIndexAsFloat = *reinterpret_cast<float*>(&i);
+        Positions[i*4 + 0] = FVector3f(-1, -1, SubIndexAsFloat);
+        Positions[i*4 + 1] = FVector3f( 1, -1, SubIndexAsFloat);
+        Positions[i*4 + 2] = FVector3f(-1,  1, SubIndexAsFloat);
+        Positions[i*4 + 3] = FVector3f( 1,  1, SubIndexAsFloat);
+
+        uint32 b = i * 4;
+        Indices[i*6 + 0] = b + 0; Indices[i*6 + 1] = b + 1; Indices[i*6 + 2] = b + 2;
+        Indices[i*6 + 3] = b + 1; Indices[i*6 + 4] = b + 3; Indices[i*6 + 5] = b + 2;
+    }
+
+    // ---- Vertex Buffer (UE5.3 API) ----
+    {
+        FRHIResourceCreateInfo CreateInfo(TEXT("SplatVertexBuffer"));
+        OutVertexBuffer = RHICmdList.CreateVertexBuffer(
+            Positions.Num() * sizeof(FVector3f),
+            BUF_Static | BUF_VertexBuffer,
+            CreateInfo);
+
+        void* Data = RHICmdList.LockBuffer(
+            OutVertexBuffer, 0,
+            Positions.Num() * sizeof(FVector3f),
+            RLM_WriteOnly);
+        FMemory::Memcpy(Data, Positions.GetData(),
+            Positions.Num() * sizeof(FVector3f));
+        RHICmdList.UnlockBuffer(OutVertexBuffer);
+    }
+
+    // ---- Index Buffer (UE5.3 API) ----
+    {
+        FRHIResourceCreateInfo CreateInfo(TEXT("SplatIndexBuffer"));
+        OutIndexBuffer = RHICmdList.CreateIndexBuffer(
+            sizeof(uint32),
+            Indices.Num() * sizeof(uint32),
+            BUF_Static | BUF_IndexBuffer,
+            CreateInfo);
+
+        void* Data = RHICmdList.LockBuffer(
+            OutIndexBuffer, 0,
+            Indices.Num() * sizeof(uint32),
+            RLM_WriteOnly);
+        FMemory::Memcpy(Data, Indices.GetData(),
+            Indices.Num() * sizeof(uint32));
+        RHICmdList.UnlockBuffer(OutIndexBuffer);
+    }
 }
 
 void FSplatSceneViewExtension::PreRenderView_RenderThread(
@@ -79,7 +153,7 @@ void FSplatSceneViewExtension::PreRenderView_RenderThread(
 	{
 		return;
 	}
-
+	
 	for (auto& Proxy : Proxies)
 	{
 		check(Proxy);
@@ -92,7 +166,7 @@ void FSplatSceneViewExtension::PreRenderView_RenderThread(
 		uint32 NumSplats = Proxy->GetNumSplats();
 
 		FRDGPassRef ProjPass = ComputeTransforms(GraphBuilder, View, Proxy);
-
+		
 		if (bIsSortingOnGPU)
 		{
 			FRDGBufferDesc IndexDesc =
@@ -166,6 +240,8 @@ void FSplatSceneViewExtension::PrePostProcessPass_RenderThread(
 
 		Shaders::FRenderSplatSharedParameters Shared =
 			SetSharedParameters(View, Proxy);
+		Shared.num_splats = Proxy->GetNumSplats();
+		
 		Shaders::FRenderSplatPS::FParameters ParamsPS;
 		check(Inputs.SceneTextures);
 		ParamsPS.RenderTargets[0] = FRenderTargetBinding(
@@ -224,7 +300,7 @@ void FSplatSceneViewExtension::PrePostProcessPass_RenderThread(
 						RHICmdList,
 						PassParameters,
 						Proxy->GetNumSplats(),
-						View);
+						View, OutVertexBuffer, OutIndexBuffer,SplatInstanceSize);
 				});
 		}
 	}
@@ -268,7 +344,8 @@ void FSplatSceneViewExtension::PostRenderBasePassMobile_RenderThread(
 			Parameters.VS.Shared = Shared;
 			Parameters.VS.Indices = Proxy->GetIndicesSRV();
 			RenderSplatCPUSort(
-				RHICmdList, &Parameters, Proxy->GetNumSplats(), InView);
+			RHICmdList, &Parameters, Proxy->GetNumSplats(), InView, OutVertexBuffer,
+OutIndexBuffer, SplatInstanceSize);
 		}
 	}
 }

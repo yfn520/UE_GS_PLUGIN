@@ -108,6 +108,9 @@ SHADER_PARAMETER_SRV(Buffer<float4>, rots)
 SHADER_PARAMETER_SRV(Buffer<float4>, scales)
 SHADER_PARAMETER(float, two_focal_length)
 SHADER_PARAMETER(FMatrix44f, local_to_view)
+SHADER_PARAMETER(uint32, num_splats)
+SHADER_PARAMETER(FMatrix44f, world_to_clip_cpu)
+SHADER_PARAMETER(FMatrix44f, view_proj)
 END_SHADER_PARAMETER_STRUCT()
 
 /**

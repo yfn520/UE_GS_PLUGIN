@@ -61,6 +61,7 @@ inline FVector3f GetOrigin(const FSceneView& View)
 inline FMatrix GetView(const FSceneView& View)
 {
 	return View.ViewMatrices.GetViewMatrix();
+	//return View.ViewMatrices.GetTranslatedViewMatrix();
 }
 
 /**
@@ -72,6 +73,7 @@ inline FMatrix GetView(const FSceneView& View)
 inline FMatrix GetViewProj(const FSceneView& View)
 {
 	return View.ViewMatrices.GetViewProjectionMatrix();
+	//return View.ViewMatrices.GetTranslatedViewProjectionMatrix();
 }
 
 /**

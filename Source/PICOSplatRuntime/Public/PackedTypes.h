@@ -279,7 +279,7 @@ struct FIndexedDistance
 	 */
 	bool operator<(const FIndexedDistance& ID) const
 	{
-		return Distance > ID.Distance;
+		return Distance < ID.Distance;
 	}
 
 	/**

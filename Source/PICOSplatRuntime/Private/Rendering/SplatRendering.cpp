@@ -119,7 +119,11 @@ void RenderSplatCPUSort(
 	FRHICommandList& RHICmdList,
 	FRenderSplatCPUSortDeps* SplatParameters,
 	uint32 NumSplats,
-	const FSceneView& View)
+	const FSceneView& View,
+	const FBufferRHIRef& VertexBuffer,
+	const FBufferRHIRef& IndexBuffer,
+	uint32 SplatInstanceSize
+	)
 {
 	check(SplatParameters);
 
@@ -149,8 +153,21 @@ void RenderSplatCPUSort(
 
 	FGraphicsPipelineStateInitializer GraphicsPSOInit;
 	GraphicsPSOInit.PrimitiveType = PT_TriangleList;
+	
+	// 改：声明顶点布局 float3 ATTRIBUTE0
+	FVertexDeclarationElementList VertexDeclarationList;
+	VertexDeclarationList.Add(FVertexElement(
+		0,                          // StreamIndex
+		0,                          // Offset
+		VET_Float3,                 // Type: float3 (x=cornerU, y=cornerV, z=subIndexBits)
+		0,                          // AttributeIndex = ATTRIBUTE0
+		sizeof(FVector3f),          // Stride
+		false                       // bUseInstanceIndex
+	));
+	
 	GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI =
-		PipelineStateCache::GetOrCreateVertexDeclaration({});
+		PipelineStateCache::GetOrCreateVertexDeclaration(VertexDeclarationList);
+	
 	GraphicsPSOInit.BoundShaderState.VertexShaderRHI =
 		VertexShader.GetVertexShader();
 	GraphicsPSOInit.BoundShaderState.PixelShaderRHI =
@@ -160,11 +177,10 @@ void RenderSplatCPUSort(
 	GraphicsPSOInit.RasterizerState = TStaticRasterizerState<>::GetRHI();
 	GraphicsPSOInit.BlendState = TStaticBlendState<
 		CW_RGBA,
-		BO_Add,
-		BF_One,
-		BF_InverseSourceAlpha,
+		BO_Add, BF_One, BF_InverseSourceAlpha,
 		BO_Add, BF_One, BF_InverseSourceAlpha
 	>::GetRHI();
+	
 	
 	// GraphicsPSOInit.BlendState = TStaticBlendState<
 	// CW_RGBA,
@@ -180,13 +196,31 @@ void RenderSplatCPUSort(
 		VertexShader,
 		VertexShader.GetVertexShader(),
 		SplatParameters->VS);
+	
 	SetShaderParameters(
 		RHICmdList,
 		PixelShader,
 		PixelShader.GetPixelShader(),
 		SplatParameters->PS);
 
-	RHICmdList.DrawPrimitive(0, 2 * NumSplats, 1);
+	//RHICmdList.DrawPrimitive(0, 2 * NumSplats, 1);
+	
+	// 改：绑定 vertex / index buffer
+	RHICmdList.SetStreamSource(0, VertexBuffer, 0);
+	// 改：DrawIndexedPrimitive instanced，替换原来的 DrawPrimitive
+	const uint32 InstanceCount = FMath::CeilToInt((float)NumSplats / SplatInstanceSize);
+	const uint32 NumPrimitives = 2 * SplatInstanceSize; // 每个 instance: SplatInstanceSize 个 quad，每 quad 2 个三角形
+
+	RHICmdList.DrawIndexedPrimitive(
+		IndexBuffer,
+		0,                          // BaseVertexIndex
+		0,                          // MinIndex
+		4 * SplatInstanceSize,      // NumVertices
+		0,                          // StartIndex
+		NumPrimitives,              // NumPrimitives
+		InstanceCount               // NumInstances
+	);
+
 }
 
 void RenderSplatGPUSort(
